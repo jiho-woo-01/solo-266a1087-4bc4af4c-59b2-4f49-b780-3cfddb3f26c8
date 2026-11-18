@@ -3,6 +3,8 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
 
@@ -12,6 +14,7 @@ import pyarrow.compute as pc
 from . import storage
 from .config import Config
 from .db import StateStore
+from .sessions import compute_sessions
 from .storage import new_file_id
 
 log = logging.getLogger("erasure")
@@ -69,6 +72,7 @@ class ErasureService:
         self._reconcile_storage()
         # every task ever created blocks its user, completed ones forever
         self.blocked_users = {row["user_id"] for row in self.store.all_tasks()}
+        self._reconcile_sessions()
         # resume unfinished erasures (pending / processing / failed)
         for task in self.store.incomplete_tasks():
             log.info("resuming erasure task %s (%s)", task["task_id"], task["status"])
@@ -95,6 +99,35 @@ class ErasureService:
     def date_lock(self, date: str) -> threading.RLock:
         with self._date_locks_guard:
             return self._date_locks.setdefault(date, threading.RLock())
+
+    def _reconcile_sessions(self) -> None:
+        """Bring materialized sessions back in line with the lake after a
+        restart: drop unreferenced session files, then rebuild every user
+        whose last rebuild never committed (dirty flag survived)."""
+        known = self.store.all_session_paths()
+        for rel in storage.list_session_files(self.config.data_dir):
+            if rel not in known:
+                log.warning("removing orphaned session file %s", rel)
+                storage.delete_file(self.config.data_dir, rel)
+        root = Path(self.config.data_dir) / storage.SESSIONS_ROOT
+        if root.is_dir():
+            for child in sorted(root.iterdir()):
+                if child.is_dir():
+                    try:  # only succeeds when the directory is empty
+                        child.rmdir()
+                    except OSError:
+                        pass
+        for user_id in self.store.dirty_session_users():
+            if user_id in self.blocked_users:
+                # erased users stay hidden and are never rebuilt
+                self.store.delete_session_set(user_id)
+                continue
+            try:
+                self.rebuild_user_sessions(user_id)
+            except Exception:
+                # the dirty flag stays set; the next restart tries again and
+                # queries keep serving the previously committed version
+                log.exception("startup session rebuild failed for user %r", user_id)
 
     # -------------------------------------------------------------- uploads
 
@@ -128,6 +161,19 @@ class ErasureService:
                 )
                 users = set(filtered.column("user_id").to_pylist())
                 self.store.record_upload(file_id, date, rel_path, filtered.num_rows, users)
+                # materialize sessions for every user whose clicks just
+                # changed; a failure here must not change the visible
+                # sessions, so each rebuild is best-effort and the dirty
+                # flag recorded with the upload drives recovery on restart
+                for user_id in sorted(users):
+                    try:
+                        self.rebuild_user_sessions(user_id)
+                    except Exception:
+                        log.exception(
+                            "session rebuild failed for user %r; "
+                            "previous version keeps serving",
+                            user_id,
+                        )
             return {
                 "blocked": blocked,
                 "stored": filtered.num_rows,
@@ -154,6 +200,82 @@ class ErasureService:
             tables = [storage.read_table(self.config.data_dir, f["path"]) for f in files]
         return pa.concat_tables(tables) if len(tables) > 1 else tables[0]
 
+    # -------------------------------------------------------------- sessions
+
+    def rebuild_user_sessions(self, user_id: str) -> None:
+        """Recompute and atomically publish one user's sessions.
+
+        Reads every click the lake currently holds for the user (across all
+        dates, each read under its date lock), writes a new session file and
+        only then swaps the registered version. If the write or the
+        registration fails, the previously published version is untouched.
+        """
+        if user_id in self.blocked_users:
+            # erased users never get sessions (re)built
+            return
+        clicks: list[tuple[datetime, str]] = []
+        for date in self.store.dates_for_user(user_id):
+            with self.date_lock(date):
+                files = self.store.active_files_for_date(date)
+                for info in files:
+                    table = storage.read_table(self.config.data_dir, info["path"])
+                    sub = table.filter(pc.equal(table.column("user_id"), user_id))
+                    clicks.extend(
+                        zip(
+                            sub.column("ts").to_pylist(),
+                            sub.column("page").to_pylist(),
+                        )
+                    )
+        old = self.store.get_session_set(user_id)
+        if not clicks:
+            # no lake data left: hide whatever was materialized before
+            old_path = self.store.delete_session_set(user_id)
+            if old_path is not None:
+                storage.delete_file(self.config.data_dir, old_path)
+            return
+        payload = {
+            "user_id": user_id,
+            "version": 1 if old is None else old["version"] + 1,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "sessions": compute_sessions(clicks),
+        }
+        rel_path = storage.write_session_json_atomic(
+            self.config.data_dir, user_id, payload["version"], payload
+        )
+        self.store.commit_session_set(
+            user_id, payload["version"], rel_path,
+            len(payload["sessions"]), len(clicks),
+        )
+        if old is not None and old["path"] != rel_path:
+            storage.delete_file(self.config.data_dir, old["path"])
+
+    def get_user_sessions(self, user_id: str) -> Optional[dict]:
+        """Return the user's currently published session set, or None.
+
+        Readers only ever load the file registered for one version, so a
+        response always contains complete sessions of a single version —
+        never a mix of old and new segments.
+        """
+        if user_id in self.blocked_users:
+            return None
+        row = self.store.get_session_set(user_id)
+        if row is None:
+            return None
+        try:
+            payload = storage.read_session_json(self.config.data_dir, row["path"])
+        except FileNotFoundError:
+            # a concurrent rebuild swapped (or an erasure hid) the version
+            # between the registry read and the file read: retry once
+            row = self.store.get_session_set(user_id)
+            if row is None:
+                return None
+            payload = storage.read_session_json(self.config.data_dir, row["path"])
+        return {
+            "user_id": user_id,
+            "version": row["version"],
+            "sessions": payload["sessions"],
+        }
+
     # -------------------------------------------------------------- erasure
 
     def submit_erasure(self, user_id: str) -> tuple[dict, bool]:
@@ -164,7 +286,11 @@ class ErasureService:
             if existing is not None:
                 return self.task_status(existing["task_id"]), False
             task_id = new_file_id()
-            self.store.accept_task(task_id, user_id)
+            # acceptance hides the user's sessions in the same transaction
+            old_session_path = self.store.accept_task(task_id, user_id)
+            if old_session_path is not None:
+                # best effort: startup orphan cleanup is the backstop
+                storage.delete_file(self.config.data_dir, old_session_path)
             # blocking takes effect immediately, before any background work
             self.blocked_users.add(user_id)
         self.worker.submit(task_id)

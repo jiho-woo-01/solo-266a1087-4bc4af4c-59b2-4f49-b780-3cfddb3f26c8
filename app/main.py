@@ -170,6 +170,15 @@ def create_app(config: Config | None = None) -> FastAPI:
             headers={"Content-Disposition": f'attachment; filename="clicks-{date}.csv"'},
         )
 
+    # ------------------------------------------------------------ sessions
+
+    @app.get("/users/{user_id}/sessions", summary="Materialized sessions of one user")
+    def user_sessions(user_id: str):
+        result = service.get_user_sessions(user_id)
+        if result is None:
+            raise HTTPException(404, f"no sessions for user {user_id!r}")
+        return result
+
     # ------------------------------------------------------------- erasure
 
     @app.post("/erasure", summary="Request erasure of a user (idempotent)")

@@ -49,6 +49,24 @@ CREATE TABLE IF NOT EXISTS restricted_dates (
     task_id TEXT NOT NULL,
     PRIMARY KEY (date, task_id)
 );
+
+-- materialized sessions: exactly one visible version per user. Readers only
+-- ever see the version registered here, never a half-written successor.
+CREATE TABLE IF NOT EXISTS session_sets (
+    user_id    TEXT PRIMARY KEY,
+    version    INTEGER NOT NULL,
+    path       TEXT NOT NULL,
+    sessions   INTEGER NOT NULL,
+    clicks     INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- users whose lake clicks changed without a committed session rebuild;
+-- rebuilt at startup so sessions always catch up with the lake
+CREATE TABLE IF NOT EXISTS session_dirty (
+    user_id    TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -104,6 +122,7 @@ class StateStore:
     def record_upload(self, file_id: str, date: str, path: str, rows: int,
                       user_ids: Iterable[str]) -> None:
         now = utcnow()
+        users = list(user_ids)
         with self.transaction() as conn:
             conn.execute(
                 "INSERT INTO files(file_id, date, path, rows, status, created_at)"
@@ -112,7 +131,13 @@ class StateStore:
             )
             conn.executemany(
                 "INSERT OR IGNORE INTO user_dates(user_id, date) VALUES (?,?)",
-                [(u, date) for u in user_ids],
+                [(u, date) for u in users],
+            )
+            # the users' materialized sessions are stale from this commit on;
+            # the flag survives crashes, so a restart always rebuilds them
+            conn.executemany(
+                "INSERT OR IGNORE INTO session_dirty(user_id, created_at) VALUES (?,?)",
+                [(u, now) for u in users],
             )
 
     def get_file(self, file_id: str) -> Optional[sqlite3.Row]:
@@ -146,10 +171,12 @@ class StateStore:
 
     # -------------------------------------------------------- erasure tasks
 
-    def accept_task(self, task_id: str, user_id: str) -> None:
+    def accept_task(self, task_id: str, user_id: str) -> Optional[str]:
         """Create the task, snapshot every active file that may hold the user's
-        data and restrict the affected dates — atomically. Runs under the
-        service commit lock, so no upload can slip in between."""
+        data, restrict the affected dates and hide the user's materialized
+        sessions — atomically. Runs under the service commit lock, so no upload
+        can slip in between. Returns the unregistered session file (or None)
+        so the caller can delete it after the commit."""
         now = utcnow()
         with self.transaction() as conn:
             conn.execute(
@@ -169,6 +196,13 @@ class StateStore:
                 " SELECT date, ? FROM user_dates WHERE user_id=?",
                 (task_id, user_id),
             )
+            # sessions of an erased user disappear with the acceptance itself
+            row = conn.execute(
+                "SELECT path FROM session_sets WHERE user_id=?", (user_id,)
+            ).fetchone()
+            conn.execute("DELETE FROM session_sets WHERE user_id=?", (user_id,))
+            conn.execute("DELETE FROM session_dirty WHERE user_id=?", (user_id,))
+        return row["path"] if row else None
 
     def get_task(self, task_id: str) -> Optional[sqlite3.Row]:
         return self.query_one("SELECT * FROM erasure_tasks WHERE task_id=?", (task_id,))
@@ -267,6 +301,52 @@ class StateStore:
             conn.execute(
                 "UPDATE erasure_files SET status='done' WHERE file_id=?", (old_file_id,)
             )
+
+    # --------------------------------------------------------------- sessions
+
+    def get_session_set(self, user_id: str) -> Optional[sqlite3.Row]:
+        return self.query_one(
+            "SELECT * FROM session_sets WHERE user_id=?", (user_id,)
+        )
+
+    def commit_session_set(self, user_id: str, version: int, path: str,
+                           sessions: int, clicks: int) -> None:
+        """Atomically publish a new session version and clear the dirty flag.
+        Until this commits, readers keep seeing the previously registered
+        version; a crash leaves the dirty flag behind for startup recovery."""
+        now = utcnow()
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO session_sets(user_id, version, path, sessions, clicks, updated_at)"
+                " VALUES (?,?,?,?,?,?)"
+                " ON CONFLICT(user_id) DO UPDATE SET version=excluded.version,"
+                " path=excluded.path, sessions=excluded.sessions,"
+                " clicks=excluded.clicks, updated_at=excluded.updated_at",
+                (user_id, version, path, sessions, clicks, now),
+            )
+            conn.execute("DELETE FROM session_dirty WHERE user_id=?", (user_id,))
+
+    def delete_session_set(self, user_id: str) -> Optional[str]:
+        """Hide a user's sessions and drop any pending rebuild flag.
+        Returns the unregistered file path (or None)."""
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT path FROM session_sets WHERE user_id=?", (user_id,)
+            ).fetchone()
+            conn.execute("DELETE FROM session_sets WHERE user_id=?", (user_id,))
+            conn.execute("DELETE FROM session_dirty WHERE user_id=?", (user_id,))
+        return row["path"] if row else None
+
+    def dirty_session_users(self) -> list[str]:
+        return [
+            r["user_id"]
+            for r in self.query(
+                "SELECT user_id FROM session_dirty ORDER BY created_at"
+            )
+        ]
+
+    def all_session_paths(self) -> set[str]:
+        return {r["path"] for r in self.query("SELECT path FROM session_sets")}
 
     # ----------------------------------------------- user dates / restrictions
 
